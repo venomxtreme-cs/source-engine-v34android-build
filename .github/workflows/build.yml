@@ -1,0 +1,116 @@
+# Public CI for the PRIVATE Source Engine 2007 (v34) Android port.
+#
+# This repository holds no source. The workflow checks the private repo
+#   venomxtreme-cs/source-engine-v34android
+# out with a PAT (secret V34_PAT: Contents: Read on that repo), builds it on a
+# GitHub runner, verifies the APK, then throws it away.
+#
+# Deliberately NO actions/upload-artifact and NO release publishing anywhere in
+# this file: the APK is never downloadable from Actions or Releases.
+name: build-v34
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Target ABI"
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+      ref:
+        description: "Private repo ref to build"
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-v34-${{ inputs.abi }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VERSION: "27.2.12479018"
+  PRIVATE_REPO: venomxtreme-cs/source-engine-v34android
+  CCACHE_COMPRESS: "true"
+  CCACHE_MAXSIZE: "3G"
+
+jobs:
+  build:
+    name: engine + apk (${{ inputs.abi }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.V34_PAT }}
+          path: src
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config python3 python3-venv python3-pip \
+            git make ccache \
+            zlib1g-dev libbz2-dev libpng-dev libjpeg-dev \
+            libfreetype6-dev libfontconfig1-dev libcurl4-gnutls-dev \
+            libedit-dev libopenal-dev
+
+      - name: Cache Android NDK
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: android-ndk-ci/r27c
+          key: ndk-${{ runner.os }}-${{ env.NDK_VERSION }}
+
+      - name: Install Android NDK
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager | head -1)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          yes | "$SDKMANAGER" --install "ndk;$NDK_VERSION" >/dev/null
+          mkdir -p android-ndk-ci
+          mv "$ANDROID_HOME/ndk/$NDK_VERSION" android-ndk-ci/r27c
+
+      - name: Point build at the NDK
+        run: |
+          NDK_ROOT="$GITHUB_WORKSPACE/android-ndk-ci/r27c"
+          [ -f "$NDK_ROOT/source.properties" ] || { echo "error: NDK missing at $NDK_ROOT"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "Using NDK $(sed -n 's/^Pkg.Revision *= *//p' "$NDK_ROOT/source.properties" | head -1)"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: src/source-engine/.ccache
+          key: ccache-${{ github.job }}-${{ inputs.abi }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ github.job }}-${{ inputs.abi }}-
+
+      - name: Build engine + APK
+        working-directory: src
+        run: |
+          echo "Source: ${{ env.PRIVATE_REPO }}@$(git rev-parse HEAD)"
+          ./build-v34.sh --abi=${{ inputs.abi }}
+
+      - name: Verify APK on runner (then discard)
+        working-directory: src
+        run: |
+          APK="out/srcv34-${{ inputs.abi }}.apk"
+          test -f "$APK"
+          BT="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)"
+          "$BT/apksigner" verify --verbose "$APK" | head -6
+          sha256sum "$APK"
+
+      # No artifact upload, no release. Runner disk is wiped when the job ends.
+      - name: Discard build output
+        if: always()
+        run: rm -rf src/out
