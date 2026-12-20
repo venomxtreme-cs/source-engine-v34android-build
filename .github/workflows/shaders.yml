@@ -1,0 +1,103 @@
+name: compile-shaders-v34
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_REPO: venomxtreme-cs/source-engine-v34android
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - name: Checkout private shader build inputs
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: main
+          token: ${{ secrets.V34_PAT }}
+          path: priv
+          sparse-checkout: shaderbuild
+
+      - name: Build matrix
+        id: set
+        run: |
+          test -f priv/shaderbuild/matrix.json
+          echo "matrix=$(cat priv/shaderbuild/matrix.json | tr -d '\n')" >> "$GITHUB_OUTPUT"
+
+  compile:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 90
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout private shader build inputs
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: main
+          token: ${{ secrets.V34_PAT }}
+          path: priv
+          sparse-checkout: shaderbuild
+
+      - name: Compile shard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $id = "${{ matrix.shard }}"
+          $work = Join-Path $env:RUNNER_TEMP "work"
+          $sd = Join-Path $work "sd"
+          Expand-Archive -Path "priv\shaderbuild\seed.zip" -DestinationPath $sd -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $sd "shaders\fxc") | Out-Null
+          Copy-Item -Path "priv\shaderbuild\shards\$id.txt" -Destination (Join-Path $sd "filelist.txt") -Force
+          $temp = Join-Path $work "temp"
+          New-Item -ItemType Directory -Force -Path $temp | Out-Null
+          $env:TEMP = $temp
+          $env:TMP = $temp
+          Write-Host "shard=$id"
+          $exe = Join-Path $sd "shadercompile.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList @('-nompi','-allowdebug','-shaderpath',$sd) -WorkingDirectory $sd -NoNewWindow -Wait -PassThru
+          Write-Host "exit=$($p.ExitCode)"
+          $out = @(Get-ChildItem (Join-Path $sd "shaders\fxc") -Filter *.vcs -ErrorAction SilentlyContinue)
+          Write-Host "vcs outputs: $($out.Count)"
+          $out | ForEach-Object { Write-Host "$($_.Name) $($_.Length)" }
+          if ($out.Count -eq 0) { throw "shadercompile produced no vcs for $id" }
+
+      - name: Upload shard outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.shard }}
+          path: ${{ runner.temp }}/work/sd/shaders/fxc/*.vcs
+          if-no-files-found: error
+          compression-level: 6
+
+  bundle:
+    needs: compile
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all shard outputs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: out-*
+          path: all
+
+      - name: Zip bundle
+        run: |
+          cd all
+          zip -r ../v34-shaders-bundle.zip .
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: v34-shaders-bundle
+          path: v34-shaders-bundle.zip
+          if-no-files-found: error
